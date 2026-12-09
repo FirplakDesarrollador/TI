@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { ArrowLeft, Save, FileText, Loader2, UserCheck, Package, X } from 'lucide-react'
@@ -29,6 +29,8 @@ function AssignDevice() {
   
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
+  const [signaturePadKey, setSignaturePadKey] = useState(0)
   const [employees, setEmployees] = useState<any[]>([])
   const [devices, setDevices] = useState<any[]>([])
   const [modal, setModal] = useState<{
@@ -145,10 +147,10 @@ function AssignDevice() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    
-    // Get current user email for history record
-    const { data: { user } } = await supabase.auth.getUser()
-    const userEmail = user?.email || 'sistema@nexus.com'
+
+    // Bloqueo síncrono: un doble toque en el celular disparaba dos envíos antes de que
+    // el botón se deshabilitara (dos historiales y dos actas con 0,4 s de diferencia)
+    if (submittingRef.current) return
 
     if (!formData.employee_id) {
       setModal({
@@ -181,18 +183,25 @@ function AssignDevice() {
     const selectedEmployee = employees.find(e => e.id.toString() === formData.employee_id.toString())
     const selectedDevice = devices.find(d => d.id.toString() === formData.device_id.toString())
     
-    console.log('Submitting assignment:', { formData, selectedEmployee, selectedDevice })
-
+    submittingRef.current = true
     setSubmitting(true)
+    let step = 'verificar la sesión'
     try {
-      // 0. Get user session
+      // 0. Las políticas de Storage y tablas exigen sesión; sin ella todo falla más adelante
       const { data: { session } } = await supabase.auth.getSession()
-      const userEmail = session?.user?.email || 'Sistema'
+      if (!session) {
+        setModal({
+          isOpen: true,
+          title: 'Sesión expirada',
+          message: 'Tu sesión expiró. Vuelve a iniciar sesión y genera el acta de nuevo.',
+          type: 'warning'
+        })
+        return
+      }
+      const userEmail = session.user.email || 'Sistema'
 
-      // 1. Update device status in ti_productos? (Maybe historical stock)
-      // For now, we just generate the PDF as requested.
-      
-      // 2. Generate PDF
+      // 1. Generate PDF
+      step = 'generar el PDF'
       const pdfBuffer = await generateAssignmentPDF({
         employeeName: selectedEmployee?.nombreCompleto || 'N/A',
         employeeId: selectedEmployee?.id?.toString() || 'N/A',
@@ -207,7 +216,8 @@ function AssignDevice() {
         signature: formData.signature
       })
 
-      // 3. Upload to Supabase Storage
+      // 2. Upload to Supabase Storage
+      step = 'subir el acta'
       const sanitizeFilename = (str: string) => {
         return str
           .normalize('NFD')
@@ -229,39 +239,69 @@ function AssignDevice() {
 
       if (uploadError) throw uploadError
 
-      // 4. Update device history FIRST to get the history ID
-      const { data: historyData, error: historyError } = await supabase
+      // 3. Registro en el historial. Si el último movimiento del equipo ya es esta misma
+      // asignación (p. ej. un reintento tras un error en el paso 4), se reutiliza en vez de duplicarla.
+      step = 'registrar la asignación'
+      const { data: lastHistory, error: lastError } = await supabase
         .from('ti_historial_stock')
-        .insert({
-          producto_id: formData.device_id,
-          empleado_id: formData.employee_id,
-          estado: 'asignado',
-          usuario: userEmail,
-          firma: formData.signature,
-          observaciones_tecnicas: 'Asignación automática desde acta de entrega',
-          observacion_salvedad: 'Sin salvedades - Proceso automático',
-          Cargo: formData.cargo
-        })
-        .select('id')
-        .single()
+        .select('id, estado, empleado_id')
+        .eq('producto_id', formData.device_id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
 
-      if (historyError) throw historyError
+      if (lastError) throw lastError
 
-      // 5. Record in Database linking to history
-      const { error: dbError } = await supabase
+      let historyId: number
+      if (lastHistory?.estado === 'asignado' && String(lastHistory.empleado_id) === String(formData.employee_id)) {
+        historyId = lastHistory.id
+      } else {
+        const { data: historyData, error: historyError } = await supabase
+          .from('ti_historial_stock')
+          .insert({
+            producto_id: formData.device_id,
+            empleado_id: formData.employee_id,
+            estado: 'asignado',
+            usuario: userEmail,
+            firma: formData.signature,
+            observaciones_tecnicas: 'Asignación automática desde acta de entrega',
+            observacion_salvedad: 'Sin salvedades - Proceso automático',
+            Cargo: formData.cargo
+          })
+          .select('id')
+          .single()
+
+        if (historyError) throw historyError
+        historyId = historyData.id
+      }
+
+      // 4. Record in Database linking to history (una sola acta por registro de historial)
+      step = 'guardar el registro del acta'
+      const { data: existingActa, error: actaLookupError } = await supabase
         .from('ti_asignaciones_pdf')
-        .insert({
-          employee_id: formData.employee_id,
-          device_id: formData.device_id,
-          pdf_url: uploadData.path,
-          employee_name: selectedEmployee?.nombreCompleto,
-          device_name: selectedDevice?.nombre_dispositivo,
-          num_serial: selectedDevice?.num_serial,
-          firma: formData.signature,
-          historial_id: historyData.id
-        })
+        .select('id')
+        .eq('historial_id', historyId)
+        .limit(1)
+        .maybeSingle()
 
-      if (dbError) throw dbError
+      if (actaLookupError) throw actaLookupError
+
+      if (!existingActa) {
+        const { error: dbError } = await supabase
+          .from('ti_asignaciones_pdf')
+          .insert({
+            employee_id: formData.employee_id,
+            device_id: formData.device_id,
+            pdf_url: uploadData.path,
+            employee_name: selectedEmployee?.nombreCompleto,
+            device_name: selectedDevice?.nombre_dispositivo,
+            num_serial: selectedDevice?.num_serial,
+            firma: formData.signature,
+            historial_id: historyId
+          })
+
+        if (dbError) throw dbError
+      }
 
       // 5. Automatic Download (Client side)
       const blob = new Blob([pdfBuffer], { type: 'application/pdf' })
@@ -271,7 +311,14 @@ function AssignDevice() {
       a.download = fileName
       document.body.appendChild(a)
       a.click()
-      window.URL.revokeObjectURL(url)
+      a.remove()
+      // Safari cancela la descarga si la URL se revoca de inmediato
+      setTimeout(() => window.URL.revokeObjectURL(url), 60_000)
+
+      // Limpia el formulario para que un nuevo toque no vuelva a asignar el mismo equipo
+      setDevices(prev => prev.filter(d => d.id.toString() !== formData.device_id.toString()))
+      setFormData(prev => ({ ...prev, employee_id: '', device_id: '', cargo: '', area: '', notas: '', signature: '' }))
+      setSignaturePadKey(k => k + 1)
 
       setModal({
         isOpen: true,
@@ -279,16 +326,18 @@ function AssignDevice() {
         message: 'Acta generada, guardada y descargada con éxito.',
         type: 'success'
       })
-      
+
     } catch (error) {
-      console.error('Error in assignment:', error)
+      console.error(`Error in assignment (${step}):`, error)
+      const detail = error instanceof Error ? error.message : (error as { message?: string })?.message
       setModal({
         isOpen: true,
         title: 'Error',
-        message: 'Ocurrió un error al generar el acta o conectar con la base de datos.',
+        message: `No se pudo ${step}.${detail ? ` Detalle: ${detail}` : ''} Puedes volver a intentarlo: no se duplicará la asignación.`,
         type: 'error'
       })
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
     }
   }
@@ -436,8 +485,9 @@ function AssignDevice() {
                 </div>
 
                 {/* Firma */}
-                <SignaturePadComponent 
-                  onSave={handleSignatureSave} 
+                <SignaturePadComponent
+                  key={signaturePadKey}
+                  onSave={handleSignatureSave}
                   onClear={handleSignatureClear} 
                 />
 

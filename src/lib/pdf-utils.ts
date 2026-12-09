@@ -79,8 +79,10 @@ export const generateAssignmentPDF = async (data: AssignmentData) => {
   // -------------------- PÁGINA 1: Acta de Entrega --------------------
   
   // Header
+  // Las imágenes se registran con alias y compresión: sin 'FAST' jsPDF las incrusta sin comprimir
+  // y la firma del lienzo (a resolución de pantalla) llevaba el acta a 3–10 MB
   if (logoBase64) {
-    doc.addImage(logoBase64, 'PNG', margin, 15, 45, 20)
+    doc.addImage(logoBase64, 'PNG', margin, 15, 45, 20, 'logo', 'FAST')
   }
   
   doc.setFontSize(11)
@@ -131,7 +133,7 @@ export const generateAssignmentPDF = async (data: AssignmentData) => {
   y += 10
   if (data.signature) {
     try {
-      doc.addImage(data.signature, 'PNG', margin, y, 40, 20)
+      doc.addImage(data.signature, 'PNG', margin, y, 40, 20, 'firma', 'FAST')
       y += 20
     } catch (e) {
       y += 20
@@ -162,7 +164,7 @@ export const generateAssignmentPDF = async (data: AssignmentData) => {
     doc.setTextColor(0, 0, 0)
     
     if (logoBase64) {
-      doc.addImage(logoBase64, 'PNG', margin, 15, 45, 20)
+      doc.addImage(logoBase64, 'PNG', margin, 15, 45, 20, 'logo', 'FAST')
     }
     
     doc.setFontSize(11)
@@ -244,7 +246,11 @@ export const generateAssignmentPDF = async (data: AssignmentData) => {
 
     // Employee side
     if (data.signature) {
-      doc.addImage(data.signature, 'PNG', margin + colWidth + margin + (colWidth / 2) - 20, currentY - 22, 40, 20)
+      try {
+        doc.addImage(data.signature, 'PNG', margin + colWidth + margin + (colWidth / 2) - 20, currentY - 22, 40, 20, 'firma', 'FAST')
+      } catch (e) {
+        console.error('Error adding signature to page 2', e)
+      }
     }
     doc.line(margin + colWidth + margin, currentY, pageWidth - margin, currentY)
     doc.text(`Nombre: ${data.employeeName}`, margin + colWidth + margin + (colWidth / 2), currentY + 5, { align: 'center' })
