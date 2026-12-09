@@ -4,6 +4,23 @@ import React, { useRef, useEffect, useState } from 'react'
 import SignaturePad from 'signature_pad'
 import { Eraser, PenTool, X, Check, Trash2 } from 'lucide-react'
 
+const MAX_SIGNATURE_WIDTH = 600
+
+// El lienzo se dibuja a la resolución de la pantalla (×3 en iPhone). Para el acta basta con
+// ~600 px de ancho, así la firma pesa poco en el PDF y en la base de datos.
+function downscaleSignature(source: HTMLCanvasElement) {
+  const scale = Math.min(1, MAX_SIGNATURE_WIDTH / source.width)
+  const out = document.createElement('canvas')
+  out.width = Math.round(source.width * scale)
+  out.height = Math.round(source.height * scale)
+  const ctx = out.getContext('2d')
+  if (!ctx) return source.toDataURL('image/png')
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, out.width, out.height)
+  ctx.drawImage(source, 0, 0, out.width, out.height)
+  return out.toDataURL('image/png')
+}
+
 interface SignaturePadComponentProps {
   onSave: (signatureData: string) => void
   onClear: () => void
@@ -66,7 +83,7 @@ export const SignaturePadComponent: React.FC<SignaturePadComponentProps> = ({ on
       alert('Por favor realice su firma antes de guardar.')
       return
     }
-    const data = signaturePadRef.current?.toDataURL('image/png')
+    const data = canvasRef.current ? downscaleSignature(canvasRef.current) : null
     if (data) {
       setSignaturePreview(data)
       onSave(data)
@@ -129,7 +146,8 @@ export const SignaturePadComponent: React.FC<SignaturePadComponentProps> = ({ on
                 <h3 className="text-xl font-black text-[#254153]">Firma Digital</h3>
                 <p className="text-sm text-[#749094]">Utilice su mouse o pantalla táctil para firmar</p>
               </div>
-              <button 
+              <button
+                type="button"
                 onClick={handleClose}
                 className="rounded-full p-2 text-[#749094] hover:bg-rose-50 hover:text-rose-500 transition-all"
               >
